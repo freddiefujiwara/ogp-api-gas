@@ -1,7 +1,6 @@
 # ogp-api-gas
 
-OGP（Open Graph）取得を専用化した Google Apps Script の Web API です。
-ブログ（blog-gas）など複数のサイトから共通で使います。
+A Google Apps Script web API that gets Open Graph (OGP) data, such as a page title or preview image. Several sites use this API, including the blog through blog-gas.
 
 ## API
 
@@ -9,15 +8,15 @@ OGP（Open Graph）取得を専用化した Google Apps Script の Web API で�
 GET {exec}?url=<取得したいURL>
 ```
 
-レスポンス（JSON）:
+This gets data for one URL. It returns JSON:
 
 ```json
 { "url": "...", "title": "...", "image": "...", "description": "..." }
 ```
 
-- OG情報が取れないURLでは `title` / `image` / `description` が空文字になります
+If there is no Open Graph data for the URL, `title`, `image`, and `description` are empty strings.
 
-### 一括取得（変換系の呼び出し側向け）
+### Get data for many URLs at once
 
 ```
 POST {exec}
@@ -30,29 +29,24 @@ Content-Type: application/json
 { "results": { "https://...": { "title": "...", "image": "...", "description": "..." } } }
 ```
 
-1回の往復で最大100件まで返します（データのないURLは結果に含まれません）。
-GAS同士の呼び出しは1回ごとの overhead が大きいため、記事変換のように
-大量のリンクを処理する場合はこちらを使ってください。
-- 結果は CacheService に6時間キャッシュされます（失敗は10分）
-- 取得は20件ずつの並列バッチ＋時間予算（40秒）で行い、遅いサイトがあっても呼び出し側を長時間待たせません
-- 本文はページが宣言する文字コード（HTTPヘッダ→metaタグの順）で復号します。楽天市場のShift_JISページの文字化け対策です
+One request returns data for up to 100 URLs. The result leaves out URLs without data. Calls between Apps Script projects take time, so use this form when you need many links, such as when converting a blog post.
 
-## キャッシュの事前温め
+- CacheService keeps successful results for 6 hours and failures for 10 minutes.
+- The API fetches up to 20 URLs in parallel at a time and stops after a 40-second time limit. This prevents a slow site from holding up the caller.
+- The API reads the page using the character encoding it declares. It checks the HTTP headers first, then the meta tags. This keeps Shift_JIS pages on Rakuten Ichiba from showing broken text.
 
-6時間ごとのタイマーで `warmOgCache` が動き、対象フォルダ内の全ドキュメントから
-単独リンクを集めて先に取得しておきます。呼び出し側はほぼキャッシュヒットになります。
+## Fill the cache ahead of time
 
-### セットアップ
+A timer runs `warmOgCache` every 6 hours. It finds standalone links in every document in the selected Drive folders and fetches them ahead of time. Most later requests can then use the cache.
 
-1. スクリプトプロパティ `WARM_FOLDER_IDS` に対象の Drive フォルダIDをカンマ区切りで設定
-   （例：ブログの本番フォルダと下書きフォルダ）
-2. エディタで `setupWarmTrigger` を1回実行（既存の同名トリガーは付け替えられます）
+### Set up the timer
 
-## 開発
+1. Set `WARM_FOLDER_IDS` in Script Properties to a comma-separated list of Drive folder IDs, such as the blog's production and draft folders.
+2. Run `setupWarmTrigger` once from the Apps Script editor. It replaces any existing trigger with the same name.
 
-- `npm test` : Vitest（カバレッジ付き）
-- `npm run build` : `src/Code.js` → `dist/Code.gs` 変換
-- デプロイは GitHub Actions（Node CI）:
-  - main 以外のブランチへの push → ステージング用プロジェクト
-  - main へのマージ → 本番プロジェクト
-- 必要な Secrets: `CLASPRC_JSON` / `DEPLOYMENT_ID`（本番）/ `STAGING_SCRIPT_ID` / `STAGING_DEPLOYMENT_ID`
+## Develop and deploy
+
+- `npm test` runs Vitest with coverage.
+- `npm run build` turns `src/Code.js` into `dist/Code.gs`.
+- GitHub Actions (Node CI) deploys pushes to branches other than `main` to staging. A merge into `main` deploys to production.
+- Required GitHub secrets: `CLASPRC_JSON`, `DEPLOYMENT_ID` (production), `STAGING_SCRIPT_ID`, and `STAGING_DEPLOYMENT_ID`.
