@@ -70,29 +70,72 @@ export const urlFetchPacificDate_ = (nowMs) => {
   return `${byType.year}-${byType.month}-${byType.day}`;
 };
 
-export const meterUrlFetch_ = (count) => {
+// Counts are buffered in execution memory and written to script
+// properties only on flush: when 50 or more are pending, when the
+// next fetch happens 10+ seconds after the first pending count, when
+// stats are read, and at the exit of the main entry points
+// (doGet/doPost and the main triggers). A flush is one getProperty +
+// one setProperty per pending day (normally one day), so a busy
+// execution no longer writes properties on every fetch. Counts from
+// an execution that dies before any flush are lost; metering is
+// best-effort and must never break the main flow.
+let urlFetchPending_ = {};
+let urlFetchPendingTotal_ = 0;
+let urlFetchPendingSinceMs_ = 0;
+let urlFetchPrunedDate_ = '';
+
+export const flushUrlFetchCount_ = () => {
   try {
-    if (!count || count < 1) return;
-    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return;
+    if (!urlFetchPendingTotal_) return true;
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return false;
     const properties = PropertiesService.getScriptProperties();
+    Object.keys(urlFetchPending_).sort().forEach((date) => {
+      const key = 'urlfetch_count_' + date;
+      const current = parseInt(properties.getProperty(key) || '0', 10);
+      properties.setProperty(key, String((Number.isNaN(current) ? 0 : current) + urlFetchPending_[date]));
+      urlFetchPendingTotal_ -= urlFetchPending_[date];
+      delete urlFetchPending_[date];
+    });
+    if (!urlFetchPendingTotal_) urlFetchPendingSinceMs_ = 0;
+    // Prune keys older than the most recent 14 days (today + 13),
+    // at most once per Pacific day per execution.
     const today = urlFetchPacificDate_(Date.now());
-    const key = URLFETCH_COUNT_PREFIX_ + today;
-    const current = parseInt(properties.getProperty(key) || '0', 10);
-    properties.setProperty(key, String((Number.isNaN(current) ? 0 : current) + count));
-    // Prune keys older than the most recent 14 days (today + 13).
-    if (properties.getProperties && properties.deleteProperty) {
+    if (urlFetchPrunedDate_ !== today && properties.getProperties && properties.deleteProperty) {
+      urlFetchPrunedDate_ = today;
       const cutoffMs = Date.parse(`${today}T00:00:00Z`) - 13 * 24 * 60 * 60 * 1000;
-      Object.keys(properties.getProperties()).forEach((k) => {
+      Object.keys(properties.getProperties() || {}).forEach((k) => {
         const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
         if (match && Date.parse(`${match[1]}T00:00:00Z`) < cutoffMs) {
           properties.deleteProperty(k);
         }
       });
     }
+    return !urlFetchPendingTotal_;
+  } catch (err) { /* metering must never break the main flow */ return false; }
+};
+
+export const meterUrlFetch_ = (count) => {
+  try {
+    const n = Math.floor(Number(count));
+    if (!Number.isFinite(n) || n < 1) return;
+    const nowMs = Date.now();
+    if (urlFetchPendingTotal_ > 0 && urlFetchPendingSinceMs_
+      && nowMs - urlFetchPendingSinceMs_ >= 10000
+      && !flushUrlFetchCount_()) {
+      // Back off after a failed flush instead of retrying the
+      // property write on every following fetch.
+      urlFetchPendingSinceMs_ = nowMs;
+    }
+    if (!urlFetchPendingTotal_) urlFetchPendingSinceMs_ = nowMs;
+    const date = urlFetchPacificDate_(nowMs);
+    urlFetchPending_[date] = (urlFetchPending_[date] || 0) + n;
+    urlFetchPendingTotal_ += n;
+    if (urlFetchPendingTotal_ >= 50) flushUrlFetchCount_();
   } catch (err) { /* metering must never break the main flow */ }
 };
 
 export const urlFetchStats_ = () => {
+  flushUrlFetchCount_();
   const counts = {};
   try {
     if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return counts;
@@ -106,6 +149,21 @@ export const urlFetchStats_ = () => {
     });
   } catch (err) { /* return whatever was collected */ }
   return counts;
+};
+
+// This app has no user authentication of its own, so the stats
+// action is gated by a dedicated script-property token instead and
+// fails closed while the property is unset: only a caller holding
+// URLFETCH_STATS_TOKEN (the owner / their collector) can read counts.
+export const URLFETCH_STATS_TOKEN_PROPERTY_ = 'URLFETCH_STATS_TOKEN';
+
+export const hasValidUrlFetchStatsToken_ = (provided) => {
+  try {
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return false;
+    const expected = PropertiesService.getScriptProperties()
+      .getProperty(URLFETCH_STATS_TOKEN_PROPERTY_);
+    return Boolean(expected) && typeof provided === 'string' && provided === expected;
+  } catch (err) { return false; }
 };
 
 export const fetchMetered_ = (...args) => {
@@ -394,10 +452,14 @@ export const collectWarmUrls_ = () => {
 };
 
 export const warmOgCache = () => {
-  const urls = collectWarmUrls_();
-  log_(`Warm targets: ${urls.length}`);
-  const resolved = resolveOgData_(urls, OG_WARM_BUDGET_MS);
-  log_(`Warm resolved: ${Object.keys(resolved).length}/${urls.length}`);
+  try {
+    const urls = collectWarmUrls_();
+    log_(`Warm targets: ${urls.length}`);
+    const resolved = resolveOgData_(urls, OG_WARM_BUDGET_MS);
+    log_(`Warm resolved: ${Object.keys(resolved).length}/${urls.length}`);
+  } finally {
+    flushUrlFetchCount_();
+  }
 };
 
 export const setupWarmTrigger = () => {
@@ -412,9 +474,12 @@ export const setupWarmTrigger = () => {
 /** -----------------------------
  *  Web API: GET ?url=<url>  or  GET ?urls=<url>|<url>|...
  *  ----------------------------- */
-export const doGet = (e) => {
+const doGetInner_ = (e) => {
   const params = (e && e.parameter) || {};
   if (params.action === 'urlfetch_stats') {
+    if (!hasValidUrlFetchStatsToken_(params.token)) {
+      return json_({ ok: false, status: 401, error: 'unauthorized' });
+    }
     return json_({ ok: true, counts: urlFetchStats_() });
   }
   if (params.urls) {
@@ -436,6 +501,14 @@ export const doGet = (e) => {
   return json_({ url, title: data.title || '', image: data.image || '', description: data.description || '' });
 };
 
+export const doGet = (e) => {
+  try {
+    return doGetInner_(e);
+  } finally {
+    flushUrlFetchCount_();
+  }
+};
+
 /**
  * Batch lookup for callers converting documents with many links:
  * POST a JSON body { "urls": ["https://...", ...] } and get back
@@ -447,6 +520,9 @@ export const doPost = (e) => {
   try {
     const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     if (body.action === 'urlfetch_stats') {
+      if (!hasValidUrlFetchStatsToken_(body.token)) {
+        return json_({ ok: false, status: 401, error: 'unauthorized' });
+      }
       return json_({ ok: true, counts: urlFetchStats_() });
     }
     const urls = (Array.isArray(body.urls) ? body.urls : [])
@@ -464,5 +540,7 @@ export const doPost = (e) => {
     return json_({ results });
   } catch (err) {
     return jsonError_(`invalid request: ${err.message}`);
+  } finally {
+    flushUrlFetchCount_();
   }
 };
