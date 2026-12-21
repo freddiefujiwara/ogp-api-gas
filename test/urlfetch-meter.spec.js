@@ -31,6 +31,7 @@ const shiftDate = (dateStr, days) =>
     .toISOString().slice(0, 10);
 
 beforeEach(() => {
+  delete global.LockService;
   // Buffered counts live in module memory across tests in this file:
   // flush any leftover into a throwaway store, then start clean.
   installProperties();
@@ -156,7 +157,7 @@ describe('buffered flushing', () => {
     expect(setPropertyCalls).toEqual([todayKey()]);
   });
 
-  it('flushes on the next fetch 10+ seconds after the first pending count', () => {
+  it('flushes 10+ seconds after the first pending count only once 20 are pending', () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date('2026-12-22T12:00:00Z'));
@@ -166,14 +167,85 @@ describe('buffered flushing', () => {
       Code.fetchMetered_('https://example.com/');
       expect(store[key]).toBeUndefined();
       vi.advanceTimersByTime(1);
+      // 10+ seconds elapsed but only 2 pending (< 20): no flush.
       Code.fetchMetered_('https://example.com/');
-      // The two older counts were flushed; the newest stays buffered.
-      expect(store[key]).toBe('2');
+      expect(store[key]).toBeUndefined();
+      expect(setPropertyCalls).toEqual([]);
+      for (let i = 0; i < 17; i += 1) Code.fetchMetered_('https://example.com/');
+      expect(store[key]).toBeUndefined();
+      // Now 20 are pending and 10+ seconds have elapsed: the next
+      // fetch flushes the 20; the newest count stays buffered.
+      Code.fetchMetered_('https://example.com/');
+      expect(store[key]).toBe('20');
       Code.flushUrlFetchCount_();
-      expect(store[key]).toBe('3');
+      expect(store[key]).toBe('21');
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('discards fewer than 20 pending at entry exit, flushes at 20', () => {
+    for (let i = 0; i < 19; i += 1) Code.fetchMetered_('https://example.com/');
+    Code.flushUrlFetchCountAtExit_();
+    // No property read/write for a small execution, and the counts
+    // are discarded rather than kept for a later flush.
+    expect(store[todayKey()]).toBeUndefined();
+    expect(setPropertyCalls).toEqual([]);
+    Code.flushUrlFetchCount_();
+    expect(store[todayKey()]).toBeUndefined();
+    for (let i = 0; i < 20; i += 1) Code.fetchMetered_('https://example.com/');
+    Code.flushUrlFetchCountAtExit_();
+    expect(store[todayKey()]).toBe('20');
+    expect(setPropertyCalls).toEqual([todayKey()]);
+  });
+
+  it('flushes under the script lock and discards counts when it cannot be obtained', () => {
+    const releaseLock = vi.fn();
+    const tryLock = vi.fn(() => false);
+    global.LockService = { getScriptLock: vi.fn(() => ({ tryLock, releaseLock })) };
+    try {
+      Code.fetchMetered_('https://example.com/');
+      expect(Code.flushUrlFetchCount_()).toBe(false);
+      expect(tryLock).toHaveBeenCalledWith(1000);
+      expect(releaseLock).not.toHaveBeenCalled();
+      expect(store[todayKey()]).toBeUndefined();
+      // Discarded, not kept: a later unlocked flush writes nothing.
+      delete global.LockService;
+      Code.flushUrlFetchCount_();
+      expect(store[todayKey()]).toBeUndefined();
+
+      // Lock obtained: get+set happen and the lock is released.
+      tryLock.mockReturnValue(true);
+      global.LockService = { getScriptLock: vi.fn(() => ({ tryLock, releaseLock })) };
+      Code.fetchMetered_('https://example.com/');
+      expect(Code.flushUrlFetchCount_()).toBe(true);
+      expect(store[todayKey()]).toBe('1');
+      expect(releaseLock).toHaveBeenCalledTimes(1);
+
+      // Already held by this execution: flush inside it without
+      // re-acquiring or releasing the outer lock.
+      const outerTryLock = vi.fn(() => true);
+      const outerReleaseLock = vi.fn();
+      global.LockService = {
+        getScriptLock: vi.fn(() => ({
+          tryLock: outerTryLock, releaseLock: outerReleaseLock, hasLock: () => true,
+        })),
+      };
+      Code.fetchMetered_('https://example.com/');
+      expect(Code.flushUrlFetchCount_()).toBe(true);
+      expect(store[todayKey()]).toBe('2');
+      expect(outerTryLock).not.toHaveBeenCalled();
+      expect(outerReleaseLock).not.toHaveBeenCalled();
+    } finally {
+      delete global.LockService;
+    }
+  });
+
+  it('flushes without LockService when it is unavailable', () => {
+    delete global.LockService;
+    Code.fetchMetered_('https://example.com/');
+    expect(Code.flushUrlFetchCount_()).toBe(true);
+    expect(store[todayKey()]).toBe('1');
   });
 
   it('flushes pending counts before stats are read', () => {
