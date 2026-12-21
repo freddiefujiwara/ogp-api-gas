@@ -1,0 +1,156 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import * as Code from '../src/Code.js';
+
+// UrlFetch consumption metering: daily counts in script properties
+// under urlfetch_count_YYYY-MM-DD (Pacific Time), read back through
+// action=urlfetch_stats.
+
+let store;
+
+const installProperties = (seed = {}) => {
+  store = { ...seed };
+  global.PropertiesService = {
+    getScriptProperties: vi.fn(() => ({
+      getProperty: vi.fn((key) => (key in store ? store[key] : null)),
+      setProperty: vi.fn((key, value) => { store[key] = String(value); }),
+      deleteProperty: vi.fn((key) => { delete store[key]; }),
+      getProperties: vi.fn(() => ({ ...store })),
+    })),
+  };
+};
+
+const todayKey = () => `urlfetch_count_${Code.urlFetchPacificDate_(Date.now())}`;
+
+const shiftDate = (dateStr, days) =>
+  new Date(Date.parse(`${dateStr}T00:00:00Z`) + days * 24 * 60 * 60 * 1000)
+    .toISOString().slice(0, 10);
+
+beforeEach(() => {
+  installProperties();
+  global.UrlFetchApp = {
+    fetch: vi.fn(() => ({ getResponseCode: () => 200, getContentText: () => '{}' })),
+    fetchAll: vi.fn((requests) => requests.map(() => ({ getResponseCode: () => 200 }))),
+  };
+  global.ContentService = {
+    MimeType: { JSON: 'JSON', JAVASCRIPT: 'JAVASCRIPT' },
+    createTextOutput: vi.fn((text) => {
+      const out = {
+        text: text || '',
+        setMimeType() { return out; },
+        setContent(content) { out.text = content; return out; },
+      };
+      return out;
+    }),
+  };
+});
+
+describe('urlFetchPacificDate_', () => {
+  it('uses the Pacific-Time calendar date (winter, PST = UTC-8)', () => {
+    expect(Code.urlFetchPacificDate_(Date.parse('2026-12-22T07:30:00Z'))).toBe('2026-12-21');
+    expect(Code.urlFetchPacificDate_(Date.parse('2026-12-22T08:30:00Z'))).toBe('2026-12-22');
+  });
+
+  it('uses the Pacific-Time calendar date (summer, PDT = UTC-7)', () => {
+    expect(Code.urlFetchPacificDate_(Date.parse('2026-07-01T06:30:00Z'))).toBe('2026-06-30');
+    expect(Code.urlFetchPacificDate_(Date.parse('2026-07-01T07:30:00Z'))).toBe('2026-07-01');
+  });
+});
+
+describe('fetchMetered_', () => {
+  it('counts one per fetch, accumulates, and passes arguments through', () => {
+    const first = Code.fetchMetered_('https://example.com/a', { muteHttpExceptions: true });
+    Code.fetchMetered_('https://example.com/b', { muteHttpExceptions: true });
+    expect(first.getResponseCode()).toBe(200);
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(2);
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledWith(
+      'https://example.com/a', { muteHttpExceptions: true });
+    expect(store[todayKey()]).toBe('2');
+  });
+
+  it('adds to an existing count and tolerates a non-numeric stored value', () => {
+    installProperties({ [todayKey()]: '41' });
+    Code.fetchMetered_('https://example.com/');
+    expect(store[todayKey()]).toBe('42');
+    installProperties({ [todayKey()]: 'not-a-number' });
+    Code.fetchMetered_('https://example.com/');
+    expect(store[todayKey()]).toBe('1');
+  });
+
+  it('prunes count keys older than the most recent 14 days only', () => {
+    const today = Code.urlFetchPacificDate_(Date.now());
+    installProperties({
+      [`urlfetch_count_${shiftDate(today, -13)}`]: '3',
+      [`urlfetch_count_${shiftDate(today, -14)}`]: '4',
+      'urlfetch_count_2020-01-01': '5',
+      OTHER_PROPERTY: 'keep-me',
+    });
+    Code.fetchMetered_('https://example.com/');
+    expect(store[`urlfetch_count_${shiftDate(today, -13)}`]).toBe('3');
+    expect(store[`urlfetch_count_${shiftDate(today, -14)}`]).toBeUndefined();
+    expect(store['urlfetch_count_2020-01-01']).toBeUndefined();
+    expect(store.OTHER_PROPERTY).toBe('keep-me');
+    expect(store[todayKey()]).toBe('1');
+  });
+
+  it('never breaks the fetch when metering fails', () => {
+    global.PropertiesService = {
+      getScriptProperties: vi.fn(() => { throw new Error('properties down'); }),
+    };
+    expect(Code.fetchMetered_('https://example.com/').getResponseCode()).toBe(200);
+    delete global.PropertiesService;
+    expect(Code.fetchMetered_('https://example.com/').getResponseCode()).toBe(200);
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('fetchAllMetered_', () => {
+  it('counts one per request in the batch', () => {
+    const requests = [{ url: 'https://example.com/1' }, { url: 'https://example.com/2' },
+      { url: 'https://example.com/3' }];
+    const responses = Code.fetchAllMetered_(requests);
+    expect(responses).toHaveLength(3);
+    expect(global.UrlFetchApp.fetchAll).toHaveBeenCalledWith(requests);
+    expect(store[todayKey()]).toBe('3');
+  });
+
+  it('counts nothing for an empty batch', () => {
+    Code.fetchAllMetered_([]);
+    expect(store[todayKey()]).toBeUndefined();
+  });
+});
+
+describe('urlFetchStats_', () => {
+  it('returns only the daily count keys, as numbers', () => {
+    installProperties({
+      'urlfetch_count_2026-12-20': '7',
+      'urlfetch_count_2026-12-21': 'oops',
+      OTHER_PROPERTY: '9',
+      'urlfetch_count_not-a-date': '3',
+    });
+    expect(Code.urlFetchStats_()).toEqual({ '2026-12-20': 7, '2026-12-21': 0 });
+  });
+
+  it('returns an empty object when properties are unavailable', () => {
+    delete global.PropertiesService;
+    expect(Code.urlFetchStats_()).toEqual({});
+  });
+});
+
+describe('action=urlfetch_stats', () => {
+  it('answers on doGet without fetching anything', () => {
+    installProperties({ 'urlfetch_count_2026-12-21': '12' });
+    const out = Code.doGet({ parameter: { action: 'urlfetch_stats' } });
+    expect(JSON.parse(out.text)).toEqual({ ok: true, counts: { '2026-12-21': 12 } });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+    expect(global.UrlFetchApp.fetchAll).not.toHaveBeenCalled();
+  });
+
+  it('answers on doPost without fetching anything', () => {
+    installProperties({ 'urlfetch_count_2026-12-21': '12' });
+    const out = Code.doPost({
+      postData: { contents: JSON.stringify({ action: 'urlfetch_stats' }) },
+    });
+    expect(JSON.parse(out.text)).toEqual({ ok: true, counts: { '2026-12-21': 12 } });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+});

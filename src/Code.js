@@ -50,6 +50,75 @@ export const json_ = (obj) => ContentService
 
 export const jsonError_ = (error) => json_({ error });
 
+// --- UrlFetch consumption metering ---
+// Counts UrlFetchApp calls per Pacific-Time day (the daily UrlFetch
+// quota resets at midnight Pacific Time) in script properties under
+// urlfetch_count_YYYY-MM-DD, keeping the most recent 14 days. Read
+// back via action=urlfetch_stats. Metering is best-effort: a failure
+// here must never break the main flow, and it uses no UrlFetch itself.
+export const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
+
+export const urlFetchPacificDate_ = (nowMs) => {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(nowMs));
+  const byType = {};
+  parts.forEach((part) => { byType[part.type] = part.value; });
+  return `${byType.year}-${byType.month}-${byType.day}`;
+};
+
+export const meterUrlFetch_ = (count) => {
+  try {
+    if (!count || count < 1) return;
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return;
+    const properties = PropertiesService.getScriptProperties();
+    const today = urlFetchPacificDate_(Date.now());
+    const key = URLFETCH_COUNT_PREFIX_ + today;
+    const current = parseInt(properties.getProperty(key) || '0', 10);
+    properties.setProperty(key, String((Number.isNaN(current) ? 0 : current) + count));
+    // Prune keys older than the most recent 14 days (today + 13).
+    if (properties.getProperties && properties.deleteProperty) {
+      const cutoffMs = Date.parse(`${today}T00:00:00Z`) - 13 * 24 * 60 * 60 * 1000;
+      Object.keys(properties.getProperties()).forEach((k) => {
+        const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+        if (match && Date.parse(`${match[1]}T00:00:00Z`) < cutoffMs) {
+          properties.deleteProperty(k);
+        }
+      });
+    }
+  } catch (err) { /* metering must never break the main flow */ }
+};
+
+export const urlFetchStats_ = () => {
+  const counts = {};
+  try {
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return counts;
+    const all = PropertiesService.getScriptProperties().getProperties() || {};
+    Object.keys(all).sort().forEach((k) => {
+      const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+      if (match) {
+        const n = parseInt(all[k], 10);
+        counts[match[1]] = Number.isNaN(n) ? 0 : n;
+      }
+    });
+  } catch (err) { /* return whatever was collected */ }
+  return counts;
+};
+
+export const fetchMetered_ = (...args) => {
+  meterUrlFetch_(1);
+  return UrlFetchApp.fetch(...args);
+};
+
+export const fetchAllMetered_ = (requests) => {
+  // fetchAll consumes one UrlFetch quota unit per request.
+  meterUrlFetch_(Array.isArray(requests) ? requests.length : 0);
+  return UrlFetchApp.fetchAll(requests);
+};
+
 /** -----------------------------
  *  OG data resolution (cache + batched fetch)
  *  ----------------------------- */
@@ -116,7 +185,7 @@ export const fetchListDataMap_ = () => {
     const raw = cache.get(LIST_DATA_CACHE_KEY);
     if (raw) return JSON.parse(raw);
   } catch (e) { /* fall through and fetch */ }
-  const res = UrlFetchApp.fetch(base, { muteHttpExceptions: true });
+  const res = fetchMetered_(base, { muteHttpExceptions: true });
   const code = res.getResponseCode();
   if (code < 200 || code >= 300) throw new Error(`List data returned ${code}`);
   const items = JSON.parse(res.getContentText());
@@ -221,7 +290,7 @@ export const resolveOgData_ = (urls, budgetMs = OG_API_BUDGET_MS) => {
       }));
       let responses = [];
       try {
-        responses = UrlFetchApp.fetchAll(requests) || [];
+        responses = fetchAllMetered_(requests) || [];
       } catch (e) {
         // One unreachable URL can make the whole batch throw. Fall
         // back to per-URL fetches for this batch only, still budgeted.
@@ -229,7 +298,7 @@ export const resolveOgData_ = (urls, budgetMs = OG_API_BUDGET_MS) => {
         responses = requests.map((req) => {
           if (Date.now() > deadline) return null;
           try {
-            return UrlFetchApp.fetch(req.url, req);
+            return fetchMetered_(req.url, req);
           } catch (fetchError) {
             log_(`OG fetch failed: ${req.url} (${fetchError.message})`);
             return null;
@@ -289,7 +358,7 @@ export const collectDocUrlsFromText_ = (text) => {
 };
 
 export const fetchDocumentText_ = (file) => {
-  const res = UrlFetchApp.fetch(
+  const res = fetchMetered_(
     `https://docs.google.com/document/d/${encodeURIComponent(file.getId())}/export?format=txt`,
     {
       headers: { Authorization: `Bearer ${ScriptApp.getOAuthToken()}` },
@@ -345,6 +414,9 @@ export const setupWarmTrigger = () => {
  *  ----------------------------- */
 export const doGet = (e) => {
   const params = (e && e.parameter) || {};
+  if (params.action === 'urlfetch_stats') {
+    return json_({ ok: true, counts: urlFetchStats_() });
+  }
   if (params.urls) {
     const urls = [...new Set(String(params.urls).split('|').map((u) => u.trim()).filter((u) => /^https?:\/\//i.test(u)))].slice(0, OG_POST_MAX_URLS);
     if (!urls.length) return jsonError_('urls parameter is required');
@@ -374,6 +446,9 @@ export const doGet = (e) => {
 export const doPost = (e) => {
   try {
     const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    if (body.action === 'urlfetch_stats') {
+      return json_({ ok: true, counts: urlFetchStats_() });
+    }
     const urls = (Array.isArray(body.urls) ? body.urls : [])
       .map((u) => outsideText_(u).trim())
       .filter((u) => /^https?:\/\//i.test(u));
